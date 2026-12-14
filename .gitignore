@@ -1,0 +1,14 @@
+/target
+/dist
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# reverse-engineering workspace (not part of the crate)
+/apk/
+/decompiled/
+/tools/
+/*.apk

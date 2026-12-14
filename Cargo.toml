@@ -1,0 +1,54 @@
+[package]
+name = "lightsmart"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Cross-platform GUI + CLI for LightsSmart / ELK-BLEDOM Bluetooth LED controllers"
+license = "MIT"
+readme = "README.md"
+keywords = ["ble", "bluetooth", "led", "elk-bledom", "lightsmart"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[lib]
+name = "lightsmart"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lightsmart"
+path = "src/main.rs"
+
+[[bin]]
+name = "lightsmart-gui"
+path = "src/bin/gui.rs"
+required-features = ["gui"]
+
+[dependencies]
+anyhow = "1.0"
+btleplug = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.5", features = ["derive", "cargo"] }
+futures = "0.3"
+tokio = { version = "1.38", features = ["macros", "rt-multi-thread", "time", "sync", "io-util", "io-std"] }
+uuid = "1"
+
+eframe = { version = "0.38", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+], optional = true }
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe"]
+# Microphone-reactive mode (needs an audio input device).
+audio = ["dep:cpal"]
+
+[dependencies.cpal]
+version = "0.15"
+optional = true
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
