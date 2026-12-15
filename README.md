@@ -82,7 +82,9 @@ Run `lightsmart-gui`. The window is split into:
 * **Device** – scan, pick a controller, connect/disconnect, read GAP name and
   model, power on/off, brightness, colour picker, warm/cool white, single
   channel.
-* **Effects** – speed, all 38 built-in effects with labels, and the 34 presets.
+* **Effects** – speed, all 38 built-in effects with labels, the 34 presets, and a
+  **Custom strobes** bank (police, ambulance, fire, beacons) streamed from the
+  desktop at up to 30 fps.
 * **Microphone & music** – sensitivity, the four rhythm styles (phone-playback
   or microphone variant), a beat-driven *party* mode, and — when built with
   `--features audio` — a **PC microphone** panel that turns loudness into
@@ -135,6 +137,8 @@ $ lightsmart --dry-run color blue
 | `timer multi` | dump the multi-timer table |
 | `sync-time` | push the computer time to the controller |
 | `party [--bpm N] [--seconds N]` | beat-driven colour show (no microphone needed) |
+| `custom list` | list the built-in police/ambulance/fire strobes |
+| `custom <name\|sequence> [--seconds N] [--speed X] [--fps N]` | stream a custom effect |
 | `raw <hex>` | send an arbitrary packet |
 | `interactive` | REPL that reuses one connection |
 
@@ -143,6 +147,44 @@ Colour names accepted: `red`, `green`, `blue`, `white`, `warmwhite`, `cyan`,
 
 Effect and scene names are matched loosely, so `seven-color-gradient`,
 `SEVEN_COLOR_GRADIENT` and `138` all resolve to the same effect.
+
+### Custom strobes (police, ambulance, fire)
+
+These effects are generated on the computer and streamed as colour frames, so
+they work on every controller regardless of which firmware effects it ships
+with. Each one is time-based and loops until Ctrl+C (or `--seconds`):
+
+```bash
+lightsmart custom list                 # show the catalogue
+lightsmart custom police --seconds 30  # red/blue double flash
+lightsmart custom police-wigwag        # single alternating flash
+lightsmart custom ambulance-eu         # blue double flash
+lightsmart custom ambulance-us         # red/white alternation
+lightsmart custom fire                 # red double flash + white burst
+lightsmart custom strobe-white         # fast white strobe
+lightsmart custom beacon-amber         # slow amber beacon
+```
+
+Tune the frame rate (`--fps 5-60`, default 30) and playback speed
+(`--speed`, default `1.0`):
+
+```bash
+lightsmart custom ambulance --speed 1.5 --fps 25 --seconds 60
+```
+
+You can also write your own pattern as `COLOUR:MILLISECONDS` steps. Colours are
+the same names as everywhere else (`red`, `blue`, `off`, …) or `#RRGGBB`:
+
+```bash
+# red 100 ms, dark 80 ms, blue 100 ms, dark 80 ms, repeat
+lightsmart custom "red:100,off:80,blue:100,off:80" --seconds 30
+
+# single-colour 60 ms flash every 300 ms
+lightsmart custom "white:60,off:240"
+```
+
+In the GUI the same catalogue is available under **Effects → Custom strobes**,
+with a speed slider and a stop button.
 
 ### Microphone-reactive mode
 

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use lightsmart::ble::{self, Link, ScannedDevice, Selector};
+use lightsmart::effects;
 use lightsmart::protocol::{
     self, modes, packet, parse, DeviceInfo, ElKCmd, MicRhythmMode, RgbMode, Scene, TimerSlot,
 };
@@ -249,11 +250,22 @@ fn worker_loop(req_rx: Receiver<Req>, evt_tx: Sender<Evt>) {
 // UI
 // ---------------------------------------------------------------------------
 
-struct Party {
-    bpm: u32,
+struct Anim {
     next: Instant,
-    step: usize,
+    start: Instant,
     stop_at: Option<Instant>,
+    kind: AnimKind,
+}
+
+enum AnimKind {
+    Party {
+        bpm: u32,
+        step: usize,
+    },
+    Custom {
+        effect: &'static effects::CustomEffect,
+        speed: f32,
+    },
 }
 
 struct App {
@@ -294,7 +306,8 @@ struct App {
     timer_reply: Option<String>,
 
     raw_hex: String,
-    party: Option<Party>,
+    anim: Option<Anim>,
+    custom_speed: f32,
 
     #[cfg(feature = "audio")]
     mic: Option<lightsmart::audio::MicCapture>,
@@ -353,7 +366,8 @@ impl App {
             timer_days: [true; 7],
             timer_reply: None,
             raw_hex: String::new(),
-            party: None,
+            anim: None,
+            custom_speed: 1.0,
             #[cfg(feature = "audio")]
             mic: None,
             #[cfg(feature = "audio")]
@@ -462,25 +476,100 @@ impl App {
         }
     }
 
-    fn drive_party(&mut self, ctx: &egui::Context) {
-        let Some(party) = self.party.as_mut() else {
+    fn start_party(&mut self) {
+        if !self.require_link() {
             return;
-        };
-        let now = Instant::now();
-        if let Some(stop) = party.stop_at {
-            if now >= stop {
-                self.party = None;
-                self.log("party stopped");
-                return;
+        }
+        self.log("beat party started");
+        self.anim = Some(Anim {
+            start: Instant::now(),
+            next: Instant::now(),
+            stop_at: None,
+            kind: AnimKind::Party { bpm: 120, step: 0 },
+        });
+    }
+
+    fn start_custom(&mut self, effect: &'static effects::CustomEffect) {
+        if !self.require_link() {
+            return;
+        }
+        self.log(format!(
+            "custom effect {} — {}",
+            effect.name, effect.description
+        ));
+        self.anim = Some(Anim {
+            start: Instant::now(),
+            next: Instant::now(),
+            stop_at: None,
+            kind: AnimKind::Custom {
+                effect,
+                speed: self.custom_speed,
+            },
+        });
+    }
+
+    fn stop_anim(&mut self) {
+        if self.anim.take().is_some() {
+            self.log("animation stopped");
+        }
+    }
+
+    fn running_custom(&self) -> Option<&'static str> {
+        match &self.anim {
+            Some(Anim {
+                kind: AnimKind::Custom { effect, .. },
+                ..
+            }) => Some(effect.name),
+            _ => None,
+        }
+    }
+
+    /// Drive the active animation (party or a custom strobe) at its own rate.
+    fn drive_anim(&mut self, ctx: &egui::Context) {
+        let mut finished = false;
+        let mut frame: Option<(u8, u8, u8)> = None;
+        let custom_speed = self.custom_speed;
+
+        if let Some(anim) = self.anim.as_mut() {
+            let now = Instant::now();
+            if anim.stop_at.map(|stop| now >= stop).unwrap_or(false) {
+                finished = true;
+            } else if now >= anim.next {
+                let start = anim.start;
+                let (rgb, wait) = match &mut anim.kind {
+                    AnimKind::Party { bpm, step } => {
+                        let (r, g, b) = modes::PARTY_PALETTE[*step % modes::PARTY_PALETTE.len()];
+                        *step += 1;
+                        (
+                            (r, g, b),
+                            Duration::from_millis(60_000 / (*bpm).max(20) as u64),
+                        )
+                    }
+                    AnimKind::Custom { effect, speed } => {
+                        *speed = custom_speed;
+                        let t = start.elapsed().as_secs_f32() * *speed;
+                        (
+                            (effect.pattern)(t),
+                            Duration::from_millis(effects::FRAME_MS),
+                        )
+                    }
+                };
+                anim.next = now + wait;
+                frame = Some(rgb);
             }
         }
-        if now >= party.next {
-            let (r, g, b) = modes::PARTY_PALETTE[party.step % modes::PARTY_PALETTE.len()];
-            party.step += 1;
-            party.next = now + Duration::from_millis(60_000 / party.bpm.max(20) as u64);
+
+        if let Some((r, g, b)) = frame {
+            self.color = egui::Color32::from_rgb(r, g, b);
             let _ = self.tx.send(Req::Send(vec![packet::rgb_audio(r, g, b)]));
         }
-        ctx.request_repaint_after(Duration::from_millis(15));
+        if finished {
+            self.anim = None;
+            self.log("animation stopped");
+        }
+        if self.anim.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(10));
+        }
     }
 
     /// Stream audio-reactive frames while the microphone is running.
@@ -664,6 +753,49 @@ impl App {
             });
 
         ui.add_space(8.0);
+        ui.heading("Custom strobes");
+        ui.label(
+            egui::RichText::new(
+                "Client-side effects streamed as colour frames: police, ambulance, fire and beacons.",
+            )
+            .weak()
+            .size(11.0),
+        );
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Slider::new(&mut self.custom_speed, 0.25..=4.0)
+                    .text("Custom speed")
+                    .fixed_decimals(2),
+            );
+        });
+        let running = self.running_custom();
+        if running.is_some() && ui.button("Stop custom effect").clicked() {
+            self.stop_anim();
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("custom")
+            .max_height(190.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for effect in effects::CUSTOM_EFFECTS {
+                        let selected = running == Some(effect.name);
+                        if ui
+                            .add(
+                                egui::Button::new(effect.label)
+                                    .min_size(egui::vec2(185.0, 30.0))
+                                    .selected(selected),
+                            )
+                            .on_hover_text(effect.description)
+                            .clicked()
+                        {
+                            self.start_custom(effect);
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
         ui.heading("Scenes");
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
@@ -719,24 +851,26 @@ impl App {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if self.party.is_some() {
+            let party_running = matches!(
+                &self.anim,
+                Some(Anim {
+                    kind: AnimKind::Party { .. },
+                    ..
+                })
+            );
+            if party_running {
                 if ui.button("Stop party").clicked() {
-                    self.party = None;
+                    self.stop_anim();
                 }
             } else if ui.button("Start beat party").clicked() {
-                self.party = Some(Party {
-                    bpm: 120,
-                    next: Instant::now(),
-                    step: 0,
-                    stop_at: None,
-                });
+                self.start_party();
             }
-            if let Some(party) = &mut self.party {
-                ui.add(
-                    egui::DragValue::new(&mut party.bpm)
-                        .range(20..=600)
-                        .suffix(" BPM"),
-                );
+            if let Some(Anim {
+                kind: AnimKind::Party { bpm, .. },
+                ..
+            }) = &mut self.anim
+            {
+                ui.add(egui::DragValue::new(bpm).range(20..=600).suffix(" BPM"));
             }
         });
 
@@ -920,7 +1054,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
-        self.drive_party(ui.ctx());
+        self.drive_anim(ui.ctx());
         #[cfg(feature = "audio")]
         self.drive_mic(ui.ctx());
 

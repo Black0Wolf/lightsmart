@@ -216,6 +216,14 @@ impl Link {
         Ok(())
     }
 
+    /// Change the pause applied after each write.
+    ///
+    /// Animation loops switch to a few milliseconds so they can stream frames
+    /// at their own frame rate; one-shot commands keep the safer default.
+    pub fn set_pace(&mut self, pace: Duration) {
+        self.pace = pace;
+    }
+
     /// Read back the current value of `fff3`.
     pub async fn read_raw(&self) -> Result<Vec<u8>> {
         let ch = self

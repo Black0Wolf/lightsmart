@@ -8,6 +8,7 @@ license = "MIT"
 readme = "README.md"
 keywords = ["ble", "bluetooth", "led", "elk-bledom", "lightsmart"]
 categories = ["command-line-utilities", "hardware-support"]
+default-run = "lightsmart"
 
 [lib]
 name = "lightsmart"

@@ -239,6 +239,24 @@ Reading is done with `7E 8A 00 00 EF` followed by a read of `fff3`.
 `effect`: `0` static, `1` breathe, `2` strobe, `3`-`6` flow variants.
 Always padded to exactly 16 colour slots.
 
+### Client-side effects (police, ambulance, fire)
+
+The police/ambulance/fire strobes are not firmware modes. They are generated on
+the computer and streamed as ordinary audio-tagged colour frames:
+
+```text
+7E 07 05 03 <r> <g> <b> 20 EF
+```
+
+at roughly 30 frames per second. Each effect is a function from time to colour,
+so the same pattern works on every clone regardless of the built-in effect
+table. `off` is simply `00 00 00`; there is no separate "blank" command. Keep
+the connection paced (`--pace` / the internal 8 ms stream pause) so writes are
+not dropped.
+
+Users can define their own pattern with `COLOUR:MILLISECONDS` steps, e.g.
+`red:100,off:80,blue:100,off:80`, which the CLI repeats until stopped.
+
 ## Reading values back
 
 The controller keeps the last value written to `fff3` in that characteristic.

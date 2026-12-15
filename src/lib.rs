@@ -8,6 +8,7 @@
 
 pub mod ble;
 pub mod cli;
+pub mod effects;
 pub mod protocol;
 pub mod state;
 

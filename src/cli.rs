@@ -7,6 +7,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 use crate::ble::{self, Link, ScannedDevice, Selector};
+use crate::effects;
 use crate::protocol::{
     self, modes, packet, parse, DeviceInfo, ElKCmd, MicRhythmMode, RgbMode, Scene, TimerSlot,
 };
@@ -140,6 +141,9 @@ pub enum Cmd {
     /// Run a beat-driven light show without a microphone
     Party(PartyArgs),
 
+    /// Run a custom streamed effect (police/ambulance/fire strobes)
+    Custom(CustomArgs),
+
     /// Send a raw packet (hex)
     Raw { hex: String },
 
@@ -178,6 +182,22 @@ pub struct PartyArgs {
     /// How long to run, in seconds (0 = forever)
     #[arg(long, default_value_t = 60)]
     pub seconds: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct CustomArgs {
+    /// Effect name; `list` prints the catalogue
+    #[arg(default_value = "list")]
+    pub name: String,
+    /// How long to run, in seconds (0 = until Ctrl+C)
+    #[arg(long, default_value_t = 0)]
+    pub seconds: u64,
+    /// Speed multiplier (1.0 = normal, 2.0 = twice as fast)
+    #[arg(long, default_value_t = 1.0)]
+    pub speed: f32,
+    /// Frames per second sent to the controller (5-60)
+    #[arg(long, default_value_t = 30)]
+    pub fps: u32,
 }
 
 #[cfg(feature = "audio")]
@@ -225,49 +245,18 @@ pub struct TimerSetArgs {
 // Named colours
 // ---------------------------------------------------------------------------
 
-const NAMED_COLORS: &[(&str, (u8, u8, u8))] = &[
-    ("red", (255, 0, 0)),
-    ("green", (0, 255, 0)),
-    ("blue", (0, 0, 255)),
-    ("white", (255, 255, 255)),
-    ("warmwhite", (255, 180, 107)),
-    ("cyan", (0, 255, 255)),
-    ("magenta", (255, 0, 255)),
-    ("purple", (128, 0, 255)),
-    ("yellow", (255, 255, 0)),
-    ("orange", (255, 128, 0)),
-    ("pink", (255, 64, 160)),
-    ("lime", (128, 255, 0)),
-    ("teal", (0, 128, 128)),
-    ("off", (0, 0, 0)),
-];
-
 pub fn parse_color(s: &str) -> Result<(u8, u8, u8)> {
-    let t = s.trim();
-    let key: String = t
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    if let Some((_, rgb)) = NAMED_COLORS.iter().find(|(n, _)| *n == key) {
-        return Ok(*rgb);
-    }
-    let digits = t.trim_start_matches('#');
-    if digits.len() == 6 && digits.chars().all(|c| c.is_ascii_hexdigit()) {
-        let r = u8::from_str_radix(&digits[0..2], 16)?;
-        let g = u8::from_str_radix(&digits[2..4], 16)?;
-        let b = u8::from_str_radix(&digits[4..6], 16)?;
-        return Ok((r, g, b));
-    }
-    Err(anyhow!(
-        "cannot parse colour {:?} (use #RRGGBB or one of: {})",
-        s,
-        NAMED_COLORS
-            .iter()
-            .map(|(n, _)| *n)
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
+    effects::parse_color(s).ok_or_else(|| {
+        anyhow!(
+            "cannot parse colour {:?} (use #RRGGBB or one of: {})",
+            s,
+            effects::NAMED_COLORS
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
 }
 
 fn parse_days(spec: &str) -> Result<u8> {
@@ -310,6 +299,9 @@ fn parse_hhmm(s: &str) -> Result<(u8, u8)> {
 // ---------------------------------------------------------------------------
 // Session
 // ---------------------------------------------------------------------------
+
+/// Pause after each write while streaming animation frames.
+pub(crate) const STREAM_PACE: Duration = Duration::from_millis(8);
 
 pub(crate) struct Session {
     selector: Selector,
@@ -368,6 +360,16 @@ impl Session {
         Ok(self.link.as_ref().unwrap())
     }
 
+    /// Like [`Session::link`], but switches to the fast pacing used by
+    /// animation loops. Reuses the open connection when there is one.
+    pub(crate) async fn stream_link(&mut self) -> Result<&Link> {
+        let _ = self.link().await?;
+        if let Some(link) = self.link.as_mut() {
+            link.set_pace(STREAM_PACE);
+        }
+        Ok(self.link.as_ref().unwrap())
+    }
+
     /// Send one or more packets (or just print them when `--dry-run`).
     pub(crate) async fn send_all(&mut self, packets: Vec<Vec<u8>>) -> Result<()> {
         if self.dry_run {
@@ -414,6 +416,7 @@ async fn dispatch(s: &mut Session, cmd: Cmd) -> Result<()> {
         Cmd::Interactive => interactive(s).await,
         Cmd::Timer { cmd } => cmd_timer(s, cmd).await,
         Cmd::Party(args) => cmd_party(s, args.bpm, args.seconds).await,
+        Cmd::Custom(args) => cmd_custom(s, args).await,
         #[cfg(feature = "audio")]
         Cmd::Audio(_) => unreachable!("audio mode is dispatched from main"),
         Cmd::On => send_simple(s, vec![packet::power(true, 0)], Some(true)).await,
@@ -677,7 +680,7 @@ async fn cmd_party(s: &mut Session, bpm: u32, seconds: u64) -> Result<()> {
         return Ok(());
     }
 
-    let link = s.link().await?;
+    let link = s.stream_link().await?;
     println!("Party mode: {} BPM. Press Ctrl+C to stop.", bpm);
     loop {
         let (r, g, b) = palette[step % palette.len()];
@@ -693,6 +696,97 @@ async fn cmd_party(s: &mut Session, bpm: u32, seconds: u64) -> Result<()> {
             }
         }
         tokio::time::sleep(period).await;
+    }
+    Ok(())
+}
+
+fn print_custom_effects() -> Result<()> {
+    println!("{:<18} {:<34} DESCRIPTION", "NAME", "LABEL");
+    for effect in effects::CUSTOM_EFFECTS {
+        println!(
+            "{:<18} {:<34} {}",
+            effect.name, effect.label, effect.description
+        );
+    }
+    println!();
+    println!("You can also pass your own sequence, COLOUR:MILLISECONDS, comma separated:");
+    println!("  lightsmart custom \"red:100,off:80,blue:100,off:80\" --seconds 30");
+    println!();
+    println!("Examples:");
+    println!("  lightsmart custom police --seconds 30");
+    println!("  lightsmart custom ambulance-eu --speed 1.5");
+    println!("  lightsmart custom fire --fps 25");
+    Ok(())
+}
+
+async fn cmd_custom(s: &mut Session, args: CustomArgs) -> Result<()> {
+    if args.name.eq_ignore_ascii_case("list") || args.name == "?" {
+        return print_custom_effects();
+    }
+
+    let builtin = effects::find(&args.name);
+    let sequence = match builtin {
+        Some(_) => None,
+        None => Some(effects::parse_sequence(&args.name).map_err(|err| {
+            anyhow!(
+                "unknown custom effect {:?} ({err}; run `lightsmart custom list`)",
+                args.name
+            )
+        })?),
+    };
+
+    let (label, description) = match builtin {
+        Some(effect) => (effect.label.to_string(), effect.description.to_string()),
+        None => (args.name.clone(), "inline sequence".to_string()),
+    };
+    let sample = |t: f32| match (builtin, &sequence) {
+        (Some(effect), _) => (effect.pattern)(t),
+        (None, Some(seq)) => seq.sample(t),
+        (None, None) => effects::OFF,
+    };
+
+    let fps = args.fps.clamp(5, 60);
+    let frame = Duration::from_millis(1000 / fps as u64);
+    let speed = args.speed.clamp(0.05, 10.0);
+    let deadline = (args.seconds > 0).then(|| Instant::now() + Duration::from_secs(args.seconds));
+
+    if s.dry_run {
+        // One second of frames, so the packet stream is visible without a lamp.
+        for i in 0..fps {
+            let t = (i as f32 / fps as f32) * speed;
+            let (r, g, b) = sample(t);
+            println!("{}", parse::hex(&packet::rgb_audio(r, g, b)));
+        }
+        return Ok(());
+    }
+
+    let link = s.stream_link().await?;
+    println!(
+        "{} — {}. {} FPS, speed x{:.2}. Press Ctrl+C to stop.",
+        label, description, fps, speed
+    );
+
+    let start = Instant::now();
+    let mut next = start;
+    loop {
+        let t = start.elapsed().as_secs_f32() * speed;
+        let (r, g, b) = sample(t);
+        link.send(&packet::rgb_audio(r, g, b)).await?;
+
+        if let Some(d) = deadline {
+            if Instant::now() >= d {
+                break;
+            }
+        }
+
+        next += frame;
+        let now = Instant::now();
+        if next > now {
+            tokio::time::sleep(next - now).await;
+        } else {
+            // We are behind schedule; resynchronise instead of bursting.
+            next = now;
+        }
     }
     Ok(())
 }
@@ -728,8 +822,40 @@ async fn interactive(s: &mut Session) -> Result<()> {
     Ok(())
 }
 
+/// Split a command line into arguments, honouring single and double quotes.
+fn tokenize(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    for c in input.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else {
+                current.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+            has_token = true;
+        } else if c.is_whitespace() {
+            if has_token {
+                tokens.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else {
+            current.push(c);
+            has_token = true;
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
 async fn run_line(s: &mut Session, input: &str) -> Result<()> {
-    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let tokens = tokenize(input);
     if tokens.is_empty() {
         return Ok(());
     }
@@ -737,7 +863,7 @@ async fn run_line(s: &mut Session, input: &str) -> Result<()> {
     let arg = |i: usize| -> Result<&str> {
         tokens
             .get(i)
-            .copied()
+            .map(String::as_str)
             .ok_or_else(|| anyhow!("`{}` needs more arguments", tokens[0]))
     };
 
@@ -756,6 +882,8 @@ async fn run_line(s: &mut Session, input: &str) -> Result<()> {
                  sens <0-255>             microphone sensitivity\n\
                  music <name|num>         music rhythm style\n\
                  diy <#hex> [<#hex>...]   custom scene\n\
+                 custom list              police/ambulance/fire strobes\n\
+                 custom <name> [seconds]  run one (default 10 s)\n\
                  timer get <slot> | timer set <slot> HH:MM on|off [days]\n\
                  timer list | timer multi\n\
                  info | raw <hex> | sync | quit"
@@ -856,6 +984,26 @@ async fn run_line(s: &mut Session, input: &str) -> Result<()> {
             )
             .await
         }
+        "custom" => {
+            if tokens.len() < 2 || tokens[1].eq_ignore_ascii_case("list") {
+                return print_custom_effects();
+            }
+            let name = tokens[1].to_string();
+            let seconds = match tokens.get(2) {
+                Some(s) => s.parse::<u64>().context("seconds")?,
+                None => 10,
+            };
+            cmd_custom(
+                s,
+                CustomArgs {
+                    name,
+                    seconds,
+                    speed: 1.0,
+                    fps: 30,
+                },
+            )
+            .await
+        }
         "timer" => {
             let sub = arg(1)?;
             match sub {
@@ -906,4 +1054,29 @@ async fn send_simple(
         s.store.set_power(&addr, on);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenizer_handles_quotes_and_spaces() {
+        assert_eq!(tokenize("custom police"), ["custom", "police"]);
+        assert_eq!(
+            tokenize(r#"custom "red:100, off:80" 10"#),
+            ["custom", "red:100, off:80", "10"]
+        );
+        assert_eq!(tokenize("  'a b'  c  "), ["a b", "c"]);
+        assert!(tokenize("   ").is_empty());
+    }
+
+    #[test]
+    fn custom_sequence_parses_through_effects() {
+        let seq = effects::parse_sequence("red:100,off:80,blue:100,off:80").unwrap();
+        assert_eq!(seq.total_ms(), 360);
+        assert_eq!(seq.sample(0.05), effects::RED);
+        assert_eq!(seq.sample(0.15), effects::OFF);
+        assert_eq!(seq.sample(0.25), effects::BLUE);
+    }
 }
